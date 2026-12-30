@@ -11,12 +11,12 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 
-from app.api.routes import router as api_router
-
-# Load environment variables from .env if present (from backend directory or cwd)
+# Load environment variables from .env BEFORE importing app modules (e.g. app.db)
 backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(backend_dir, ".env"), override=True)
 load_dotenv(override=True)
+
+from app.api.routes import router as api_router
 
 app = FastAPI(
     title="DevLens AI API",
@@ -47,8 +47,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Register API Router
+# Register API Router with /api prefix and root for flexible endpoint consumption
 app.include_router(api_router, prefix="/api")
+app.include_router(api_router)
 
 @app.get("/api/health")
 async def health_check():

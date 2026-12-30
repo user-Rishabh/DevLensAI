@@ -2,8 +2,12 @@ import os
 import json
 import tempfile
 import glob
+from dotenv import load_dotenv
 # pyrefly: ignore [missing-import]
 from supabase import create_client, Client
+
+_backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+load_dotenv(os.path.join(_backend_dir, ".env"), override=False)
 
 supabase_url = os.getenv("SUPABASE_URL")
 supabase_key = os.getenv("SUPABASE_KEY")
@@ -23,6 +27,8 @@ else:
 LOCAL_FILE_CONTENTS_CACHE: dict[tuple[str, str], str] = {}
 LOCAL_SUMMARIES_CACHE: dict[tuple[str, str], dict] = {}
 LOCAL_REPO_ANALYSIS_CACHE: dict[str, dict] = {}
+LOCAL_COCHANGE_CACHE: dict[str, dict] = {}
+LOCAL_EDGES_CACHE: dict[str, list[dict]] = {}
 
 # Local disk cache directory for offline resilience
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "devlens_cache")
@@ -364,6 +370,214 @@ def get_repo_analysis(repo_id: str) -> dict | None:
             return clean_obsolete_entries(fresh)
 
     return None
+
+
+def save_cochange(repo_id: str, records: list[dict], metadata: dict) -> None:
+    """
+    Persists mined co-change coupling records and metadata to memory, disk cache,
+    and the Supabase `cochange` table.
+    """
+    payload = {
+        "repo_id": repo_id,
+        "records": records,
+        "metadata": metadata
+    }
+    # 1. In-memory cache
+    LOCAL_COCHANGE_CACHE[repo_id] = payload
+
+    # 2. Disk cache for offline resilience
+    try:
+        repo_cache_dir = os.path.join(CACHE_DIR, repo_id)
+        os.makedirs(repo_cache_dir, exist_ok=True)
+        cochange_disk_path = os.path.join(repo_cache_dir, "cochange.json")
+        with open(cochange_disk_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+    except Exception as e:
+        print(f"[DevLens AI Warning] Failed to write co-change to disk cache: {str(e)}")
+
+    # 3. Supabase upload
+    if supabase is not None and records:
+        chunk_size = 100
+        for i in range(0, len(records), chunk_size):
+            batch = records[i:i + chunk_size]
+            try:
+                supabase.table("cochange").upsert(batch).execute()
+            except Exception as e:
+                print(f"[DevLens AI Warning] Supabase cochange upsert skipped (stored in local cache): {str(e)}")
+                break
+
+    print(f"[DevLens AI] Co-change cache complete. Cached {len(records)} coupling pairs for repo ID: {repo_id}")
+
+
+def get_cochange(repo_id: str, file_path: str) -> dict:
+    """
+    Retrieves co-change coupled files for a specific file in a repository.
+    Returns matching files with evidence strings, total commit count, and warnings if < 100 commits.
+    """
+    normalized_file = file_path.replace("\\", "/").strip().lstrip("./")
+
+    cached_payload = LOCAL_COCHANGE_CACHE.get(repo_id)
+
+    # 1. Check local disk cache if not in memory
+    if not cached_payload:
+        cochange_disk_path = os.path.join(CACHE_DIR, repo_id, "cochange.json")
+        if os.path.exists(cochange_disk_path):
+            try:
+                with open(cochange_disk_path, "r", encoding="utf-8") as f:
+                    cached_payload = json.load(f)
+                    LOCAL_COCHANGE_CACHE[repo_id] = cached_payload
+            except Exception:
+                pass
+
+    records: list[dict] = []
+    metadata: dict = {}
+
+    if cached_payload:
+        records = cached_payload.get("records", [])
+        metadata = cached_payload.get("metadata", {})
+    elif supabase is not None:
+        try:
+            res = supabase.table("cochange")\
+                .select("*")\
+                .eq("repo_id", repo_id)\
+                .eq("file_a", normalized_file)\
+                .order("confidence", desc=True)\
+                .execute()
+            if res.data:
+                records = res.data
+        except Exception as e:
+            print(f"[DevLens AI Warning] Supabase cochange query failed: {str(e)}")
+
+    # If no data found yet and this is the local DevLens workspace, dynamically analyze local repo
+    if not records and repo_id == LOCAL_WORKSPACE_REPO_ID:
+        try:
+            from app.analysis.git_cochange import analyze_cochange
+            workspace_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+            mined = analyze_cochange(workspace_root, repo_id)
+            save_cochange(repo_id, mined["records"], mined["metadata"])
+            records = mined["records"]
+            metadata = mined["metadata"]
+        except Exception as e:
+            print(f"[DevLens AI Warning] Dynamic local co-change analysis failed: {str(e)}")
+
+    # Filter records where file_a == normalized_file
+    matching = [
+        r for r in records
+        if r.get("file_a", "").replace("\\", "/").strip().lstrip("./").lower() == normalized_file.lower()
+    ]
+
+    # Sort descending by confidence and together count
+    matching.sort(key=lambda r: (r.get("confidence", 0), r.get("together", 0)), reverse=True)
+
+    results = []
+    for r in matching:
+        together = r.get("together", 0)
+        commits_a = r.get("commits_a", 0)
+        conf = r.get("confidence", 0.0)
+        results.append({
+            "file": r.get("file_b"),
+            "together": together,
+            "commits_a": commits_a,
+            "confidence": conf,
+            "evidence": f"changed together in {together} of {commits_a} commits"
+        })
+
+    return {
+        "repo_id": repo_id,
+        "file": file_path,
+        "total_commits_analyzed": metadata.get("total_commits", 0),
+        "qualifying_commits": metadata.get("qualifying_commits", 0),
+        "warning": metadata.get("warning"),
+        "cochange": results
+    }
+
+
+def save_edges(repo_id: str, edges: list[dict]) -> None:
+    """
+    Persists file-to-file import edges to memory, disk cache, and the Supabase `edges` table.
+    """
+    LOCAL_EDGES_CACHE[repo_id] = edges
+
+    # 1. Disk cache
+    try:
+        repo_cache_dir = os.path.join(CACHE_DIR, repo_id)
+        os.makedirs(repo_cache_dir, exist_ok=True)
+        edges_disk_path = os.path.join(repo_cache_dir, "edges.json")
+        with open(edges_disk_path, "w", encoding="utf-8") as f:
+            json.dump(edges, f)
+    except Exception as e:
+        print(f"[DevLens AI Warning] Failed to write edges to disk cache: {str(e)}")
+
+    # 2. Supabase upload
+    if supabase is not None and edges:
+        chunk_size = 100
+        for i in range(0, len(edges), chunk_size):
+            batch = edges[i:i + chunk_size]
+            try:
+                supabase.table("edges").upsert(batch).execute()
+            except Exception as e:
+                print(f"[DevLens AI Warning] Supabase edges upsert skipped (stored in local cache): {str(e)}")
+                break
+
+    print(f"[DevLens AI] Edges cache complete. Cached {len(edges)} import edges for repo ID: {repo_id}")
+
+
+def get_edges(repo_id: str) -> list[dict]:
+    """
+    Retrieves file-to-file import edges for a given repository.
+    Checks memory -> disk -> Supabase -> local workspace dynamic extraction.
+    """
+    # 1. In-memory
+    if repo_id in LOCAL_EDGES_CACHE:
+        return LOCAL_EDGES_CACHE[repo_id]
+
+    # 2. Disk cache
+    edges_disk_path = os.path.join(CACHE_DIR, repo_id, "edges.json")
+    if os.path.exists(edges_disk_path):
+        try:
+            with open(edges_disk_path, "r", encoding="utf-8") as f:
+                edges = json.load(f)
+                LOCAL_EDGES_CACHE[repo_id] = edges
+                return edges
+        except Exception:
+            pass
+
+    # 3. Supabase
+    if supabase is not None:
+        try:
+            res = supabase.table("edges").select("*").eq("repo_id", repo_id).execute()
+            if res.data:
+                LOCAL_EDGES_CACHE[repo_id] = res.data
+                return res.data
+        except Exception as e:
+            print(f"[DevLens AI Warning] Supabase edges query failed: {str(e)}")
+
+    # 4. Fallback to extracting from local workspace if analyzing DevLens repo
+    if repo_id == LOCAL_WORKSPACE_REPO_ID:
+        try:
+            from app.analysis.treesitter_parser import extract_file_edges_treesitter
+            from app.ingestion.filter import build_file_tree
+            workspace_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+            file_tree = build_file_tree(workspace_root)
+            if file_tree:
+                edges = extract_file_edges_treesitter(workspace_root, file_tree, repo_id)
+                save_edges(repo_id, edges)
+                return edges
+        except Exception as e:
+            print(f"[DevLens AI Warning] Dynamic local edges extraction failed: {str(e)}")
+
+    return []
+
+
+def get_file_dependents(repo_id: str, file_path: str, max_depth: int = 3) -> dict:
+    """
+    Computes all downstream dependents of a file using reverse BFS on import edges.
+    """
+    from app.analysis.reverse_bfs import compute_dependents_bfs
+    edges = get_edges(repo_id)
+    return compute_dependents_bfs(edges, file_path, max_depth=max_depth)
+
+
 
 
 

@@ -10,6 +10,8 @@ from app.ingestion.filter import build_file_tree
 from app.ingestion.cleanup import cleanup_repo
 from app.analysis.dependency_graph import extract_dependencies, get_all_project_files
 from app.analysis.git_hotspots import get_hotspots
+from app.analysis.git_cochange import analyze_cochange
+from app.analysis.treesitter_parser import extract_file_edges_treesitter
 from app.db import (
     supabase,
     save_file_contents,
@@ -18,6 +20,11 @@ from app.db import (
     get_cached_file_summary,
     save_file_summary,
     get_repo_analysis,
+    save_cochange,
+    get_cochange,
+    save_edges,
+    get_edges,
+    get_file_dependents,
 )
 from app.llm.summarizer import summarize_file
 from app.llm.rag_answer import generate_rag_answer
@@ -65,6 +72,10 @@ class IngestRequest(BaseModel):
 class SearchRequest(BaseModel):
     query: str
     top_k: int = 10
+
+class IssueSeedRequest(BaseModel):
+    issue_input: str
+    github_token: Optional[str] = None
 
 class IngestResponse(BaseModel):
     repo_id: str
@@ -125,16 +136,20 @@ def ingest_repository(request: IngestRequest):
                 detail="Failed to parse repository structure. The repository might be empty or restricted."
             )
             
-        # 5. Perform code analysis (dependencies & git hotspots)
+        # 5. Perform code analysis (Tree-sitter edges, dependencies, git hotspots & co-change coupling)
         _set_stage(repo_id, "git_mining")
+        edges = extract_file_edges_treesitter(local_path, file_tree, repo_id)
         dependencies = extract_dependencies(local_path, file_tree)
         hotspots = get_hotspots(local_path)
+        cochange_data = analyze_cochange(local_path, repo_id)
         
         # 6. Save to database
         _set_stage(repo_id, "saving")
         project_files = get_all_project_files(file_tree)
         save_file_contents(repo_id, local_path, project_files)
         save_repo_analysis(repo_id, file_tree, dependencies, hotspots)
+        save_cochange(repo_id, cochange_data["records"], cochange_data["metadata"])
+        save_edges(repo_id, edges)
 
         # Mark ingest complete; indexing will update from here
         _set_stage(repo_id, "chunking")
@@ -504,6 +519,99 @@ def cleanup_noise_chunks(repo_id: str):
         "deleted_count": deleted_count,
         "excluded_files_purged": list(excluded_paths)
     }
+
+@router.get("/repos/{repo_id}/cochange")
+def get_repo_cochange(
+    repo_id: str,
+    file: str = Query(..., description="Target file path to find co-changing coupled files")
+):
+    """
+    Returns files coupled with the target file via git co-change history.
+    Includes evidence string ('changed together in N of M commits') and
+    a warning if the repository has fewer than 100 commits.
+    """
+    return get_cochange(repo_id, file)
+
+@router.get("/repos/{repo_id}/edges")
+def get_repo_edges(repo_id: str):
+    """
+    Returns all file-to-file import edges extracted via Tree-sitter AST parsing.
+    """
+    edges = get_edges(repo_id)
+    return {
+        "repo_id": repo_id,
+        "total_edges": len(edges),
+        "edges": edges
+    }
+
+@router.get("/repos/{repo_id}/dependents")
+def get_repo_dependents(
+    repo_id: str,
+    file: str = Query(..., description="Target file path"),
+    max_depth: int = Query(3, ge=1, le=5, description="Maximum reverse BFS search depth")
+):
+    """
+    Computes files that depend on the target file using reverse BFS on Tree-sitter import edges.
+    Returns dependents up to depth 3 with path evidence.
+    """
+    return get_file_dependents(repo_id, file, max_depth=max_depth)
+
+@router.post("/repos/{repo_id}/issue-seeds")
+def post_issue_seeds(repo_id: str, request: IssueSeedRequest):
+    """
+    Extracts and verifies issue seed files from regex entities, hybrid search, and past fix PRs.
+    Computes seed confidence score and returns HIGH/MID/LOW confidence tier.
+    """
+    try:
+        from app.analysis.issue_seed_finder import localize_issue_seeds
+        return localize_issue_seeds(repo_id, request.issue_input, github_token=request.github_token)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to localize issue seeds: {str(e)}")
+
+@router.post("/repos/{repo_id}/issue-plan")
+def post_issue_plan(repo_id: str, request: IssueSeedRequest):
+    """
+    Computes comprehensive Issue-to-Code Guide plan for an issue:
+    - Seeds from 3 verified signals
+    - Read order (seeds -> dependencies -> dependents)
+    - Blast radius (reverse BFS)
+    - Hidden coupling (high co-change without import graph link)
+    - Related test mapping (naming, imports, co-change)
+    - Ranked candidate files using the 0.4 / 0.4 / 0.2 scoring formula
+    """
+    try:
+        from app.analysis.issue_ranker import rank_and_build_issue_plan
+        return rank_and_build_issue_plan(repo_id, request.issue_input, github_token=request.github_token)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate issue plan: {str(e)}")
+
+@router.post("/repos/{repo_id}/issue-guide")
+def post_issue_guide(repo_id: str, request: IssueSeedRequest):
+    """
+    Executes complete Issue-to-Code Guide (Phase 4 + Phase 5):
+    1. Deterministically computes seeds, read order, blast radius, hidden coupling, tests (Phase 4).
+    2. Passes structured facts (never raw chunks) to the LLM plan writer (Phase 5).
+    3. Validates that every file path in the output exists in the factual plan.
+    """
+    try:
+        from app.analysis.issue_ranker import rank_and_build_issue_plan
+        from app.llm.plan_writer import write_issue_plan_guide
+        
+        plan_data = rank_and_build_issue_plan(repo_id, request.issue_input, github_token=request.github_token)
+        guide_result = write_issue_plan_guide(plan_data)
+        
+        return {
+            "plan": plan_data,
+            "guide": guide_result
+        }
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate issue guide: {str(e)}")
 
 @router.get("/repos/{repo_id}/similar-chunks")
 def get_similar_chunks(repo_id: str, query: str = Query(..., description="Semantic query text"), limit: int = Query(5, description="Number of results to retrieve")):

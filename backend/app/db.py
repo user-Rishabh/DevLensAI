@@ -2,8 +2,12 @@ import os
 import json
 import tempfile
 import glob
+from dotenv import load_dotenv
 # pyrefly: ignore [missing-import]
 from supabase import create_client, Client
+
+_backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+load_dotenv(os.path.join(_backend_dir, ".env"), override=False)
 
 supabase_url = os.getenv("SUPABASE_URL")
 supabase_key = os.getenv("SUPABASE_KEY")

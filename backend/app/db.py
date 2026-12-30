@@ -23,6 +23,7 @@ else:
 LOCAL_FILE_CONTENTS_CACHE: dict[tuple[str, str], str] = {}
 LOCAL_SUMMARIES_CACHE: dict[tuple[str, str], dict] = {}
 LOCAL_REPO_ANALYSIS_CACHE: dict[str, dict] = {}
+LOCAL_COCHANGE_CACHE: dict[str, dict] = {}
 
 # Local disk cache directory for offline resilience
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "devlens_cache")
@@ -364,6 +365,127 @@ def get_repo_analysis(repo_id: str) -> dict | None:
             return clean_obsolete_entries(fresh)
 
     return None
+
+
+def save_cochange(repo_id: str, records: list[dict], metadata: dict) -> None:
+    """
+    Persists mined co-change coupling records and metadata to memory, disk cache,
+    and the Supabase `cochange` table.
+    """
+    payload = {
+        "repo_id": repo_id,
+        "records": records,
+        "metadata": metadata
+    }
+    # 1. In-memory cache
+    LOCAL_COCHANGE_CACHE[repo_id] = payload
+
+    # 2. Disk cache for offline resilience
+    try:
+        repo_cache_dir = os.path.join(CACHE_DIR, repo_id)
+        os.makedirs(repo_cache_dir, exist_ok=True)
+        cochange_disk_path = os.path.join(repo_cache_dir, "cochange.json")
+        with open(cochange_disk_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+    except Exception as e:
+        print(f"[DevLens AI Warning] Failed to write co-change to disk cache: {str(e)}")
+
+    # 3. Supabase upload
+    if supabase is not None and records:
+        chunk_size = 100
+        for i in range(0, len(records), chunk_size):
+            batch = records[i:i + chunk_size]
+            try:
+                supabase.table("cochange").upsert(batch).execute()
+            except Exception as e:
+                print(f"[DevLens AI Warning] Supabase cochange upsert skipped (stored in local cache): {str(e)}")
+                break
+
+    print(f"[DevLens AI] Co-change cache complete. Cached {len(records)} coupling pairs for repo ID: {repo_id}")
+
+
+def get_cochange(repo_id: str, file_path: str) -> dict:
+    """
+    Retrieves co-change coupled files for a specific file in a repository.
+    Returns matching files with evidence strings, total commit count, and warnings if < 100 commits.
+    """
+    normalized_file = file_path.replace("\\", "/").strip().lstrip("./")
+
+    cached_payload = LOCAL_COCHANGE_CACHE.get(repo_id)
+
+    # 1. Check local disk cache if not in memory
+    if not cached_payload:
+        cochange_disk_path = os.path.join(CACHE_DIR, repo_id, "cochange.json")
+        if os.path.exists(cochange_disk_path):
+            try:
+                with open(cochange_disk_path, "r", encoding="utf-8") as f:
+                    cached_payload = json.load(f)
+                    LOCAL_COCHANGE_CACHE[repo_id] = cached_payload
+            except Exception:
+                pass
+
+    records: list[dict] = []
+    metadata: dict = {}
+
+    if cached_payload:
+        records = cached_payload.get("records", [])
+        metadata = cached_payload.get("metadata", {})
+    elif supabase is not None:
+        try:
+            res = supabase.table("cochange")\
+                .select("*")\
+                .eq("repo_id", repo_id)\
+                .eq("file_a", normalized_file)\
+                .order("confidence", desc=True)\
+                .execute()
+            if res.data:
+                records = res.data
+        except Exception as e:
+            print(f"[DevLens AI Warning] Supabase cochange query failed: {str(e)}")
+
+    # If no data found yet and this is the local DevLens workspace, dynamically analyze local repo
+    if not records and repo_id == LOCAL_WORKSPACE_REPO_ID:
+        try:
+            from app.analysis.git_cochange import analyze_cochange
+            workspace_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+            mined = analyze_cochange(workspace_root, repo_id)
+            save_cochange(repo_id, mined["records"], mined["metadata"])
+            records = mined["records"]
+            metadata = mined["metadata"]
+        except Exception as e:
+            print(f"[DevLens AI Warning] Dynamic local co-change analysis failed: {str(e)}")
+
+    # Filter records where file_a == normalized_file
+    matching = [
+        r for r in records
+        if r.get("file_a", "").replace("\\", "/").strip().lstrip("./").lower() == normalized_file.lower()
+    ]
+
+    # Sort descending by confidence and together count
+    matching.sort(key=lambda r: (r.get("confidence", 0), r.get("together", 0)), reverse=True)
+
+    results = []
+    for r in matching:
+        together = r.get("together", 0)
+        commits_a = r.get("commits_a", 0)
+        conf = r.get("confidence", 0.0)
+        results.append({
+            "file": r.get("file_b"),
+            "together": together,
+            "commits_a": commits_a,
+            "confidence": conf,
+            "evidence": f"changed together in {together} of {commits_a} commits"
+        })
+
+    return {
+        "repo_id": repo_id,
+        "file": file_path,
+        "total_commits_analyzed": metadata.get("total_commits", 0),
+        "qualifying_commits": metadata.get("qualifying_commits", 0),
+        "warning": metadata.get("warning"),
+        "cochange": results
+    }
+
 
 
 

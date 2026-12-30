@@ -47,8 +47,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Register API Router
+# Register API Router with /api prefix and root for flexible endpoint consumption
 app.include_router(api_router, prefix="/api")
+app.include_router(api_router)
 
 @app.get("/api/health")
 async def health_check():

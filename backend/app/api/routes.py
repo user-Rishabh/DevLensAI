@@ -10,6 +10,7 @@ from app.ingestion.filter import build_file_tree
 from app.ingestion.cleanup import cleanup_repo
 from app.analysis.dependency_graph import extract_dependencies, get_all_project_files
 from app.analysis.git_hotspots import get_hotspots
+from app.analysis.git_cochange import analyze_cochange
 from app.db import (
     supabase,
     save_file_contents,
@@ -18,6 +19,8 @@ from app.db import (
     get_cached_file_summary,
     save_file_summary,
     get_repo_analysis,
+    save_cochange,
+    get_cochange,
 )
 from app.llm.summarizer import summarize_file
 from app.llm.rag_answer import generate_rag_answer
@@ -125,16 +128,18 @@ def ingest_repository(request: IngestRequest):
                 detail="Failed to parse repository structure. The repository might be empty or restricted."
             )
             
-        # 5. Perform code analysis (dependencies & git hotspots)
+        # 5. Perform code analysis (dependencies, git hotspots & co-change coupling)
         _set_stage(repo_id, "git_mining")
         dependencies = extract_dependencies(local_path, file_tree)
         hotspots = get_hotspots(local_path)
+        cochange_data = analyze_cochange(local_path, repo_id)
         
         # 6. Save to database
         _set_stage(repo_id, "saving")
         project_files = get_all_project_files(file_tree)
         save_file_contents(repo_id, local_path, project_files)
         save_repo_analysis(repo_id, file_tree, dependencies, hotspots)
+        save_cochange(repo_id, cochange_data["records"], cochange_data["metadata"])
 
         # Mark ingest complete; indexing will update from here
         _set_stage(repo_id, "chunking")
@@ -504,6 +509,18 @@ def cleanup_noise_chunks(repo_id: str):
         "deleted_count": deleted_count,
         "excluded_files_purged": list(excluded_paths)
     }
+
+@router.get("/repos/{repo_id}/cochange")
+def get_repo_cochange(
+    repo_id: str,
+    file: str = Query(..., description="Target file path to find co-changing coupled files")
+):
+    """
+    Returns files coupled with the target file via git co-change history.
+    Includes evidence string ('changed together in N of M commits') and
+    a warning if the repository has fewer than 100 commits.
+    """
+    return get_cochange(repo_id, file)
 
 @router.get("/repos/{repo_id}/similar-chunks")
 def get_similar_chunks(repo_id: str, query: str = Query(..., description="Semantic query text"), limit: int = Query(5, description="Number of results to retrieve")):

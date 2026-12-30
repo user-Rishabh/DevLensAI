@@ -98,10 +98,12 @@ def download_repo_zip(owner: str, repo_name: str, temp_dir: str) -> str:
             
     raise Exception(f"All ZIP fallback URLs failed. Last error: {str(last_error)}")
 
-def clone_repo(github_url: str) -> str:
+def clone_repo(github_url: str, depth: int | None = None) -> str:
     """
-    Clones a GitHub repository to a temporary directory with a configurable history depth.
-    Enforces a 120-second timeout. Fallback to downloading a ZIP file if git is not available.
+    Clones a GitHub repository to a temporary directory.
+    If depth is None (default), performs a full clone without --depth to preserve history
+    for co-change and commit analysis. If depth is provided, clones with --depth <depth>.
+    Enforces a 180-second timeout. Fallback to downloading a ZIP file if git is not available.
     Returns the path to the cloned repository.
     Raises HTTPException (400, 422, or 500) if validation or cloning fails.
     """
@@ -117,27 +119,30 @@ def clone_repo(github_url: str) -> str:
     else:
         print(f"[DevLens AI] Repository size of {owner}/{repo_name} fetched: Unknown")
 
-    # Get CLONE_DEPTH from environment variables with fallback to 100
-    clone_depth_str = os.getenv("CLONE_DEPTH", "100")
-    try:
-        clone_depth = int(clone_depth_str)
-    except ValueError:
-        clone_depth = 100
+    # If depth not explicitly passed, check env var CLONE_DEPTH (defaulting to None for full clone)
+    if depth is None and os.getenv("CLONE_DEPTH"):
+        try:
+            depth = int(os.getenv("CLONE_DEPTH"))
+        except ValueError:
+            depth = None
 
     # Create a unique temporary directory
     temp_dir = tempfile.mkdtemp(prefix=f"devlens_{owner}_{repo_name}_")
 
-    # Construct the git command for clone with history depth
-    cmd = ["git", "clone", "--depth", str(clone_depth), github_url.strip(), temp_dir]
+    # Construct the git command (full clone if depth is None)
+    if depth is not None and depth > 0:
+        cmd = ["git", "clone", "--depth", str(depth), github_url.strip(), temp_dir]
+    else:
+        cmd = ["git", "clone", github_url.strip(), temp_dir]
 
     try:
-        # Run clone with a 120-second timeout
+        # Run clone with a 180-second timeout
         result = subprocess.run(
             cmd, 
             capture_output=True, 
             text=True, 
             check=True, 
-            timeout=120
+            timeout=180
         )
         return temp_dir
         

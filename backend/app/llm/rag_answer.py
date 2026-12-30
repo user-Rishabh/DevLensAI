@@ -352,7 +352,10 @@ def generate_rag_answer(
                 print(f"[DevLens AI RateLimit] Catch-all rate limit detected. Reducing budget to {current_prompt_budget} tokens. Waiting {delay}s...")
                 time.sleep(delay)
             else:
-                print(f"[DevLens AI Error] Unexpected error during RAG answer generation: {str(e)}")
+                print(f"[DevLens AI Error] Error during Groq RAG answer generation: {str(e)}. Attempting Gemini fallback...")
+                gemini_fallback = try_gemini_rag_fallback(system_prompt, user_prompt, packed.get("selected_chunks", []))
+                if gemini_fallback:
+                    return gemini_fallback
                 return {
                     "answer": f"An error occurred while synthesizing the answer: {str(e)}",
                     "cited_chunks": []
